@@ -1,0 +1,25 @@
+[package]
+name = "linein-gui"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+linein-core = { path = "../linein-core" }
+vst-host = { path = "../vst-host" }
+eframe = "0.29"
+tray-icon = "0.19"
+rfd = "0.15"
+dirs = "5.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+log = "0.4"
+env_logger = "0.11"
+parking_lot = "0.12"
+
+[target.'cfg(windows)'.dependencies.windows-sys]
+version = "0.59"
+features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_Console",
+]

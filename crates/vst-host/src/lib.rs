@@ -2,6 +2,8 @@
 
 pub mod plugin;
 pub mod rack;
+pub mod scanner;
 pub mod vst2;
 pub mod vst3;
+mod vst3_host;
 pub mod window;

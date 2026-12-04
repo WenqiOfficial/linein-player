@@ -1,13 +1,12 @@
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-
+use crate::{
+    plugin::PluginInstance, vst2::Vst2Plugin, vst3::Vst3Plugin, window::NativeEditorWindow,
+};
+use base64::{engine::general_purpose::STANDARD, Engine};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-
-use crate::plugin::PluginInstance;
-use crate::vst2::Vst2Plugin;
-use crate::vst3::Vst3Plugin;
-use crate::window::NativeEditorWindow;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PluginPreset {
@@ -16,6 +15,8 @@ pub struct PluginPreset {
     pub bypassed: bool,
     pub wet_dry: f32,
     pub state_base64: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parameters: Vec<f32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -24,214 +25,270 @@ pub struct RackPreset {
     pub plugins: Vec<PluginPreset>,
 }
 
+pub type SharedPlugin = Arc<Mutex<Box<dyn PluginInstance>>>;
+
 pub struct PluginSlot {
-    pub plugin: Arc<Mutex<Box<dyn PluginInstance>>>,
-    pub editor_window: Option<NativeEditorWindow>,
-    pub wet_dry: f32,
+    pub preset: PluginPreset,
+    pub error: Option<String>,
+    pub has_editor: bool,
+    pub plugin: Option<SharedPlugin>,
+    pub editor: Option<NativeEditorWindow>,
+    mix: Arc<AtomicU32>,
+}
+
+impl PluginSlot {
+    pub fn processing_enabled(&self) -> bool {
+        self.plugin.is_some() && !self.preset.bypassed && self.preset.wet_dry > 0.0
+    }
+
+    pub fn from_instance(preset: PluginPreset, plugin: Box<dyn PluginInstance>) -> Self {
+        let mut preset = preset;
+        preset.name = plugin.name();
+        Self {
+            has_editor: plugin.has_editor(),
+            preset,
+            plugin: Some(Arc::new(Mutex::new(plugin))),
+            error: None,
+            editor: None,
+            mix: Arc::default(),
+        }
+    }
+    pub fn update_mix(&self) {
+        let target = if self.preset.bypassed {
+            0.0
+        } else {
+            self.preset.wet_dry.clamp(0.0, 1.0)
+        };
+        self.mix.store(target.to_bits(), Ordering::Relaxed);
+    }
+    fn open(preset: PluginPreset, rate: f32, block: usize) -> Result<Self, String> {
+        let path = &preset.path;
+        let mut plugin: Box<dyn PluginInstance> = if path.is_dir()
+            || path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("vst3"))
+        {
+            Box::new(Vst3Plugin::load(path, rate, block)?)
+        } else {
+            match Vst2Plugin::load(path, rate, block) {
+                Ok(plugin) => Box::new(plugin),
+                Err(first) => Box::new(
+                    Vst3Plugin::load(path, rate, block)
+                        .map_err(|second| format!("{first} / {second}"))?,
+                ),
+            }
+        };
+        if let Some(encoded) = &preset.state_base64 {
+            let bytes = STANDARD.decode(encoded).map_err(|err| err.to_string())?;
+            if !plugin.set_state(&bytes) {
+                return Err("插件拒绝恢复已保存的状态".into());
+            }
+        }
+        for (index, value) in preset
+            .parameters
+            .iter()
+            .enumerate()
+            .take(plugin.num_params())
+        {
+            plugin.set_param(index, *value);
+        }
+        Ok(Self::from_instance(preset, plugin))
+    }
+    fn snapshot(&self) -> PluginPreset {
+        let mut preset = self.preset.clone();
+        if let Some(instance) = &self.plugin {
+            let plugin = instance.lock();
+            if let Some(bytes) = plugin.get_state().filter(|bytes| !bytes.is_empty()) {
+                preset.state_base64 = Some(STANDARD.encode(bytes));
+                preset.parameters.clear();
+            }
+            if preset.state_base64.is_none() || plugin.save_controller_parameters() {
+                preset.parameters = (0..plugin.num_params())
+                    .map(|index| plugin.get_param(index))
+                    .collect();
+            }
+        }
+        preset
+    }
 }
 
 pub struct PluginRack {
     pub slots: Vec<PluginSlot>,
-    sample_rate: f32,
-    block_size: usize,
-    // Scratch de-interleaved channel buffers for zero-allocation processing
-    in_l: Vec<f32>,
-    in_r: Vec<f32>,
-    out_l: Vec<f32>,
-    out_r: Vec<f32>,
-    dry_l: Vec<f32>,
-    dry_r: Vec<f32>,
+    rate: f32,
+    block: usize,
 }
 
 impl PluginRack {
-    pub fn new(sample_rate: f32, block_size: usize) -> Self {
+    pub fn new(rate: f32, block: usize) -> Self {
         Self {
             slots: Vec::new(),
-            sample_rate,
-            block_size,
-            in_l: vec![0.0; block_size],
-            in_r: vec![0.0; block_size],
-            out_l: vec![0.0; block_size],
-            out_r: vec![0.0; block_size],
-            dry_l: vec![0.0; block_size],
-            dry_r: vec![0.0; block_size],
+            rate,
+            block,
         }
     }
-
-    /// Load a VST plugin (.dll for VST2 or .vst3 for VST3) and append to rack
     pub fn load_plugin(&mut self, path: &Path) -> Result<usize, String> {
-        let ext = path
-            .extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_lowercase();
-
-        let plugin: Box<dyn PluginInstance> = if ext == "vst3" || path.is_dir() {
-            match Vst3Plugin::load(path, self.sample_rate, self.block_size) {
-                Ok(p) => Box::new(p),
-                Err(e) => {
-                    // Fallback to VST2 if it's a dll named .vst3
-                    Vst2Plugin::load(path, self.sample_rate, self.block_size)
-                        .map(|p| Box::new(p) as Box<dyn PluginInstance>)
-                        .map_err(|e2| format!("Failed as VST3 ({}) and as VST2 ({})", e, e2))?
-                }
-            }
-        } else {
-            // Assume .dll / VST2
-            match Vst2Plugin::load(path, self.sample_rate, self.block_size) {
-                Ok(p) => Box::new(p),
-                Err(e) => {
-                    // Fallback to VST3
-                    Vst3Plugin::load(path, self.sample_rate, self.block_size)
-                        .map(|p| Box::new(p) as Box<dyn PluginInstance>)
-                        .map_err(|e2| format!("Failed as VST2 ({}) and as VST3 ({})", e, e2))?
-                }
-            }
-        };
-
-        let slot = PluginSlot {
-            plugin: Arc::new(Mutex::new(plugin)),
-            editor_window: None,
+        let preset = PluginPreset {
+            name: String::new(),
+            path: path.into(),
+            bypassed: false,
             wet_dry: 1.0,
+            state_base64: None,
+            parameters: vec![],
         };
-
-        self.slots.push(slot);
+        self.slots
+            .push(PluginSlot::open(preset, self.rate, self.block)?);
         Ok(self.slots.len() - 1)
     }
-
-    /// Remove a plugin slot
-    pub fn remove_plugin(&mut self, index: usize) {
-        if index < self.slots.len() {
-            self.slots.remove(index);
-        }
-    }
-
-    /// Move plugin slot up
-    pub fn move_up(&mut self, index: usize) {
-        if index > 0 && index < self.slots.len() {
-            self.slots.swap(index, index - 1);
-        }
-    }
-
-    /// Move plugin slot down
-    pub fn move_down(&mut self, index: usize) {
-        if index + 1 < self.slots.len() {
-            self.slots.swap(index, index + 1);
-        }
-    }
-
-    /// Open plugin native GUI editor
     pub fn open_editor(&mut self, index: usize) {
         if let Some(slot) = self.slots.get_mut(index) {
-            let should_open = match &slot.editor_window {
-                Some(w) => !w.is_open(),
-                None => true,
-            };
-
-            if should_open {
-                slot.editor_window = Some(NativeEditorWindow::open(slot.plugin.clone()));
+            if slot.has_editor && !slot.editor.as_ref().is_some_and(|window| window.is_open()) {
+                if let Some(plugin) = &slot.plugin {
+                    slot.editor = Some(NativeEditorWindow::open(plugin.clone()));
+                }
             }
         }
     }
+    pub fn retry(&mut self, index: usize) -> Result<(), String> {
+        let slot = self.slots.get_mut(index).ok_or("效果器已移除")?;
+        *slot = PluginSlot::open(slot.preset.clone(), self.rate, self.block)?;
+        Ok(())
+    }
+    pub fn save_preset(&self, name: &str) -> RackPreset {
+        RackPreset {
+            name: name.into(),
+            plugins: self.slots.iter().map(PluginSlot::snapshot).collect(),
+        }
+    }
+    fn prepare(
+        &self,
+        preset: &RackPreset,
+        rate: f32,
+        block: usize,
+        allow_missing: impl Fn(usize) -> bool,
+    ) -> Result<Self, String> {
+        let mut candidate = Self::new(rate, block);
+        for (index, entry) in preset.plugins.iter().enumerate() {
+            let slot = match PluginSlot::open(entry.clone(), rate, block) {
+                Ok(slot) => slot,
+                Err(error) if allow_missing(index) => PluginSlot {
+                    preset: entry.clone(),
+                    error: Some(error),
+                    has_editor: false,
+                    editor: None,
+                    plugin: None,
+                    mix: Arc::default(),
+                },
+                Err(error) => {
+                    return Err(format!(
+                        "第 {} 项 · {} · {error}",
+                        index + 1,
+                        entry.path.display()
+                    ))
+                }
+            };
+            candidate.slots.push(slot);
+        }
+        Ok(candidate)
+    }
+    pub fn load_preset(&mut self, preset: &RackPreset) -> Result<(), String> {
+        *self = self.prepare(preset, self.rate, self.block, |_| false)?;
+        Ok(())
+    }
+    pub fn restore_session(&mut self, preset: &RackPreset) {
+        if let Ok(candidate) = self.prepare(preset, self.rate, self.block, |_| true) {
+            *self = candidate;
+        }
+    }
+    pub fn reconfigured(&self, rate: f32, block: usize) -> Result<Self, String> {
+        self.prepare(&self.save_preset("current"), rate, block, |index| {
+            self.slots[index].error.is_some()
+        })
+    }
+    pub fn processor(&self) -> RackProcessor {
+        RackProcessor {
+            slots: self
+                .slots
+                .iter()
+                .filter_map(|slot| {
+                    let plugin = slot.plugin.as_ref()?;
+                    slot.update_mix();
+                    let wet = f32::from_bits(slot.mix.load(Ordering::Relaxed));
+                    Some(ProcessingSlot {
+                        audio: plugin.lock().realtime(),
+                        plugin: plugin.clone(),
+                        mix: slot.mix.clone(),
+                        wet,
+                        target: wet,
+                        remaining: 0,
+                    })
+                })
+                .collect(),
+            ramp_frames: (self.rate as usize / 200).max(1),
+            input: [vec![0.0; self.block], vec![0.0; self.block]],
+            output: [vec![0.0; self.block], vec![0.0; self.block]],
+        }
+    }
+}
 
-    /// Process interleaved stereo audio through all active plugins sequentially
-    pub fn process_interleaved_stereo(&mut self, buffer: &mut [f32], frames: usize) {
-        if self.slots.is_empty() || frames == 0 {
+struct ProcessingSlot {
+    audio: Option<crate::plugin::SharedProcessor>,
+    plugin: SharedPlugin,
+    mix: Arc<AtomicU32>,
+    wet: f32,
+    target: f32,
+    remaining: usize,
+}
+pub struct RackProcessor {
+    slots: Vec<ProcessingSlot>,
+    ramp_frames: usize,
+    input: [Vec<f32>; 2],
+    output: [Vec<f32>; 2],
+}
+
+impl RackProcessor {
+    pub fn process(&mut self, buffer: &mut [f32], frames: usize) {
+        if self.slots.is_empty() {
             return;
         }
-
-        // Resize scratch buffers if necessary
-        if self.in_l.len() < frames {
-            self.in_l.resize(frames, 0.0);
-            self.in_r.resize(frames, 0.0);
-            self.out_l.resize(frames, 0.0);
-            self.out_r.resize(frames, 0.0);
-            self.dry_l.resize(frames, 0.0);
-            self.dry_r.resize(frames, 0.0);
-        }
-
-        // De-interleave
-        for i in 0..frames {
-            self.in_l[i] = buffer[i * 2];
-            self.in_r[i] = buffer[i * 2 + 1];
-        }
-
-        for slot in self.slots.iter_mut() {
-            let mut plugin = slot.plugin.lock();
-            if plugin.is_bypassed() {
-                continue;
+        let block = self.input[0].len().max(1);
+        let length = buffer.len().min(frames.saturating_mul(2)) / 2 * 2;
+        for chunk in buffer[..length].chunks_mut(block * 2) {
+            let count = chunk.len() / 2;
+            for (index, frame) in chunk.as_chunks::<2>().0.iter().enumerate() {
+                self.input[0][index] = frame[0];
+                self.input[1][index] = frame[1];
             }
-
-            let wet_dry = slot.wet_dry.clamp(0.0, 1.0);
-            if wet_dry < 1.0 {
-                self.dry_l[..frames].copy_from_slice(&self.in_l[..frames]);
-                self.dry_r[..frames].copy_from_slice(&self.in_r[..frames]);
-            }
-
-            {
-                let inputs: [&[f32]; 2] = [&self.in_l[..frames], &self.in_r[..frames]];
-                let mut outputs: [&mut [f32]; 2] = [
-                    &mut self.out_l[..frames],
-                    &mut self.out_r[..frames],
-                ];
-
-                plugin.process(&inputs, &mut outputs, frames);
-            }
-
-            if wet_dry < 1.0 {
-                for i in 0..frames {
-                    self.in_l[i] = self.dry_l[i] * (1.0 - wet_dry) + self.out_l[i] * wet_dry;
-                    self.in_r[i] = self.dry_r[i] * (1.0 - wet_dry) + self.out_r[i] * wet_dry;
+            for slot in &mut self.slots {
+                let target = f32::from_bits(slot.mix.load(Ordering::Relaxed));
+                if target != slot.target {
+                    slot.target = target;
+                    slot.remaining = self.ramp_frames;
                 }
-            } else {
-                self.in_l[..frames].copy_from_slice(&self.out_l[..frames]);
-                self.in_r[..frames].copy_from_slice(&self.out_r[..frames]);
-            }
-        }
-
-        // Interleave back into master buffer
-        for i in 0..frames {
-            buffer[i * 2] = self.in_l[i];
-            buffer[i * 2 + 1] = self.in_r[i];
-        }
-    }
-
-    /// Save rack configuration to preset
-    pub fn save_preset(&self, name: &str) -> RackPreset {
-        let mut plugins = Vec::new();
-        for slot in &self.slots {
-            let p = slot.plugin.lock();
-            let state_base64 = p.get_state().map(|b| base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &b));
-            plugins.push(PluginPreset {
-                path: p.path().to_path_buf(),
-                name: p.name(),
-                bypassed: p.is_bypassed(),
-                wet_dry: slot.wet_dry,
-                state_base64,
-            });
-        }
-
-        RackPreset {
-            name: name.to_string(),
-            plugins,
-        }
-    }
-
-    /// Load rack configuration from preset
-    pub fn load_preset(&mut self, preset: &RackPreset) {
-        self.slots.clear();
-        for p in &preset.plugins {
-            if let Ok(idx) = self.load_plugin(&p.path) {
-                if let Some(slot) = self.slots.get_mut(idx) {
-                    slot.wet_dry = p.wet_dry;
-                    let mut plugin = slot.plugin.lock();
-                    plugin.set_bypassed(p.bypassed);
-                    if let Some(ref b64) = p.state_base64 {
-                        if let Ok(bytes) = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64) {
-                            plugin.set_state(&bytes);
-                        }
+                if slot.wet == 0.0 && target == 0.0 {
+                    continue;
+                }
+                let [left, right] = &mut self.output;
+                left[..count].copy_from_slice(&self.input[0][..count]);
+                right[..count].copy_from_slice(&self.input[1][..count]);
+                let inputs: [&[f32]; 2] = [&self.input[0][..count], &self.input[1][..count]];
+                let mut outputs: [&mut [f32]; 2] = [&mut left[..count], &mut right[..count]];
+                if let Some(audio) = &slot.audio {
+                    audio.lock().process(&inputs, &mut outputs, count);
+                } else {
+                    slot.plugin.lock().process(&inputs, &mut outputs, count);
+                }
+                for index in 0..count {
+                    if slot.remaining > 0 {
+                        slot.wet += (target - slot.wet) / slot.remaining as f32;
+                        slot.remaining -= 1;
+                    }
+                    for (input, output) in self.input.iter_mut().zip(&self.output) {
+                        input[index] += slot.wet * (output[index] - input[index]);
                     }
                 }
+            }
+            for (index, frame) in chunk.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                *frame = [self.input[0][index], self.input[1][index]];
             }
         }
     }

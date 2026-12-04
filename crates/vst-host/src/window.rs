@@ -1,164 +1,181 @@
-use std::ffi::OsStr;
-use std::os::windows::ffi::OsStrExt;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::thread::{self, JoinHandle};
-
-use parking_lot::Mutex;
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{GetStockObject, BLACK_BRUSH};
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GetMessageW, PostQuitMessage, RegisterClassExW, ShowWindow, TranslateMessage,
-    CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, MSG, SW_SHOW,
-    WNDCLASSEXW, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
+use crate::rack::SharedPlugin;
+use std::{ptr, sync::Once};
+use windows_sys::Win32::{
+    Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
+    Graphics::Gdi::{GetStockObject, BLACK_BRUSH},
+    System::LibraryLoader::GetModuleHandleW,
+    UI::{
+        HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow},
+        WindowsAndMessaging::*,
+    },
 };
 
-use crate::plugin::PluginInstance;
-
+struct WindowState {
+    plugin: SharedPlugin,
+    hwnd: HWND,
+}
 pub struct NativeEditorWindow {
-    open: Arc<AtomicBool>,
-    thread_handle: Option<JoinHandle<()>>,
+    state: Box<WindowState>,
 }
 
 impl NativeEditorWindow {
-    /// Open the plugin editor in a native Win32 window in a dedicated message pump thread
-    pub fn open(plugin: Arc<Mutex<Box<dyn PluginInstance>>>) -> Self {
-        let (title, width, height) = {
-            let p = plugin.lock();
-            let name = p.name();
-            let rect = p.get_editor_rect();
-            let (w, h) = if let Some(r) = rect {
-                (r.width().max(320) as i32, r.height().max(240) as i32)
-            } else {
-                (640, 480)
-            };
-            (name, w, h)
-        };
-
-        let open = Arc::new(AtomicBool::new(true));
-        let open_clone = open.clone();
-        let title_clone = title.clone();
-
-        let thread_handle = thread::spawn(move || {
-            unsafe {
-                let h_instance = GetModuleHandleW(std::ptr::null());
-                let class_name = to_wide_chars("LineIn_VST_Host_Class");
-                let window_title = to_wide_chars(&format!("LineIn Player - {}", title_clone));
-
-                let wnd_class = WNDCLASSEXW {
-                    cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-                    style: CS_HREDRAW | CS_VREDRAW,
-                    lpfnWndProc: Some(wnd_proc),
-                    cbClsExtra: 0,
-                    cbWndExtra: 0,
-                    hInstance: h_instance,
-                    hIcon: std::ptr::null_mut(),
-                    hCursor: std::ptr::null_mut(),
-                    hbrBackground: GetStockObject(BLACK_BRUSH as i32) as _,
-                    lpszMenuName: std::ptr::null(),
-                    lpszClassName: class_name.as_ptr(),
-                    hIconSm: std::ptr::null_mut(),
-                };
-
-                RegisterClassExW(&wnd_class);
-
-                let mut rect = RECT {
-                    left: 0,
-                    top: 0,
-                    right: width,
-                    bottom: height,
-                };
-
-                let style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
-                AdjustWindowRectEx(&mut rect, style, 0, 0);
-
-                let win_w = rect.right - rect.left;
-                let win_h = rect.bottom - rect.top;
-
-                let hwnd = CreateWindowExW(
-                    0,
-                    class_name.as_ptr(),
-                    window_title.as_ptr(),
-                    style,
-                    CW_USEDEFAULT,
-                    CW_USEDEFAULT,
-                    win_w,
-                    win_h,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    h_instance,
-                    std::ptr::null_mut(),
-                );
-
-                if hwnd.is_null() {
-                    open_clone.store(false, Ordering::SeqCst);
-                    return;
-                }
-
-                // Attach VST Editor to this HWND
-                {
-                    let mut p = plugin.lock();
-                    p.open_editor(hwnd as isize);
-                }
-
-                ShowWindow(hwnd, SW_SHOW);
-
-                // Run message pump
-                let mut msg: MSG = std::mem::zeroed();
-                while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
-                    TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
-                }
-
-                // Window closed
-                {
-                    let mut p = plugin.lock();
-                    p.close_editor();
-                }
-
-                open_clone.store(false, Ordering::SeqCst);
-            }
+    pub fn open(plugin: SharedPlugin) -> Self {
+        let mut state = Box::new(WindowState {
+            plugin,
+            hwnd: ptr::null_mut(),
         });
-
-        Self {
-            open,
-            thread_handle: Some(thread_handle),
+        let (name, rect) = {
+            let instance = state.plugin.lock();
+            (instance.name(), instance.get_editor_rect())
+        };
+        let title: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        let class: Vec<u16> = "LineInEffectEditor".encode_utf16().chain([0]).collect();
+        unsafe {
+            let module = GetModuleHandleW(ptr::null());
+            static REGISTER: Once = Once::new();
+            REGISTER.call_once(|| {
+                let mut descriptor: WNDCLASSW = std::mem::zeroed();
+                descriptor.hInstance = module;
+                descriptor.lpszClassName = class.as_ptr();
+                descriptor.lpfnWndProc = Some(window_proc);
+                descriptor.hbrBackground = GetStockObject(BLACK_BRUSH) as _;
+                descriptor.hCursor = LoadCursorW(ptr::null_mut(), IDC_ARROW);
+                RegisterClassW(&descriptor);
+            });
+            let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
+            let hwnd = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                title.as_ptr(),
+                style,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                640,
+                480,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                module,
+                ptr::null(),
+            );
+            if !hwnd.is_null() {
+                state.hwnd = hwnd;
+                SetWindowLongPtrW(
+                    hwnd,
+                    GWLP_USERDATA,
+                    (&mut *state as *mut WindowState) as isize,
+                );
+                let dpi = GetDpiForWindow(hwnd).max(96);
+                let mut instance = state.plugin.lock();
+                let opened = instance.open_editor(hwnd as isize);
+                if opened {
+                    instance.editor_scale(dpi as f32 / 96.0);
+                }
+                let size = instance.get_editor_rect().or(rect);
+                drop(instance);
+                if opened {
+                    if let Some(size) = size {
+                        resize_client(hwnd, size.width(), size.height());
+                    }
+                    SetTimer(hwnd, 1, 40, None);
+                    ShowWindow(hwnd, SW_SHOW);
+                } else {
+                    DestroyWindow(hwnd);
+                }
+            }
+        }
+        Self { state }
+    }
+    pub fn is_open(&self) -> bool {
+        !self.state.hwnd.is_null()
+    }
+    pub fn close_and_wait(&mut self) {
+        if self.is_open() {
+            unsafe {
+                SendMessageW(self.state.hwnd, WM_CLOSE, 0, 0);
+            }
         }
     }
+}
 
-    pub fn is_open(&self) -> bool {
-        self.open.load(Ordering::Relaxed)
-    }
+pub(crate) unsafe fn resize_client(hwnd: HWND, width: i32, height: i32) {
+    let mut rect = RECT {
+        left: 0,
+        top: 0,
+        right: width.clamp(1, 16384),
+        bottom: height.clamp(1, 16384),
+    };
+    AdjustWindowRectExForDpi(
+        &mut rect,
+        GetWindowLongPtrW(hwnd, GWL_STYLE) as u32,
+        0,
+        0,
+        GetDpiForWindow(hwnd).max(96),
+    );
+    SetWindowPos(
+        hwnd,
+        ptr::null_mut(),
+        0,
+        0,
+        rect.right - rect.left,
+        rect.bottom - rect.top,
+        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOZORDER,
+    );
 }
 
 impl Drop for NativeEditorWindow {
     fn drop(&mut self) {
-        // Let background window message thread finish cleanly without blocking UI
-        self.thread_handle.take();
+        self.close_and_wait();
     }
 }
 
-unsafe extern "system" fn wnd_proc(
+unsafe extern "system" fn window_proc(
     hwnd: HWND,
-    msg: u32,
+    message: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    match msg {
-        windows_sys::Win32::UI::WindowsAndMessaging::WM_CLOSE => {
-            DestroyWindow(hwnd);
-            0
+    let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowState;
+    if !state.is_null() {
+        match message {
+            WM_CLOSE => {
+                KillTimer(hwnd, 1);
+                (*state).plugin.lock().close_editor();
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            WM_NCDESTROY => {
+                (*state).hwnd = ptr::null_mut();
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            }
+            WM_TIMER if wparam == 1 => {
+                if let Some(mut plugin) = (*state).plugin.try_lock() {
+                    plugin.editor_idle();
+                }
+                return 0;
+            }
+            WM_DPICHANGED if lparam != 0 => {
+                let rect = &*(lparam as *const RECT);
+                SetWindowPos(
+                    hwnd,
+                    ptr::null_mut(),
+                    rect.left,
+                    rect.top,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                PostMessageW(hwnd, WM_APP + 1, wparam, 0);
+                return 0;
+            }
+            value if value == WM_APP + 1 => {
+                (*state)
+                    .plugin
+                    .lock()
+                    .editor_scale((wparam & 0xffff) as f32 / 96.0);
+                return 0;
+            }
+            _ => {}
         }
-        windows_sys::Win32::UI::WindowsAndMessaging::WM_DESTROY => {
-            PostQuitMessage(0);
-            0
-        }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
-}
-
-fn to_wide_chars(s: &str) -> Vec<u16> {
-    OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+    DefWindowProcW(hwnd, message, wparam, lparam)
 }

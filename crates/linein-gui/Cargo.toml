@@ -8,6 +8,7 @@ linein-core = { path = "../linein-core" }
 vst-host = { path = "../vst-host" }
 eframe = "0.29"
 tray-icon = "0.19"
+raw-window-handle = "0.6"
 rfd = "0.15"
 dirs = "5.0"
 serde = { version = "1.0", features = ["derive"] }
@@ -15,11 +16,23 @@ serde_json = "1.0"
 log = "0.4"
 env_logger = "0.11"
 parking_lot = "0.12"
+tempfile = "3"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
+winit = "0.30"
+
+[target.'cfg(windows)'.dependencies]
+memmap2 = "0.9"
 
 [target.'cfg(windows)'.dependencies.windows-sys]
 version = "0.59"
 features = [
     "Win32_Foundation",
+    "Win32_Storage_FileSystem",
     "Win32_UI_WindowsAndMessaging",
     "Win32_System_Console",
+    "Win32_System_Com",
+    "Win32_System_Threading",
 ]

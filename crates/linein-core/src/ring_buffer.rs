@@ -2,26 +2,28 @@ use rtrb::{Consumer, Producer, RingBuffer};
 
 pub struct AudioRingBuffer;
 
-pub type AudioProducer = Producer<f32>;
-pub type AudioConsumer = Consumer<f32>;
+pub type AudioProducer = Producer<[f32; 2]>;
+pub type AudioConsumer = Consumer<[f32; 2]>;
 
 impl AudioRingBuffer {
     /// Creates a lock-free ring buffer with the specified capacity in samples.
     /// Typically 48000 * 2 (1 second of stereo audio at 48kHz).
     pub fn create(capacity: usize) -> (AudioProducer, AudioConsumer) {
-        RingBuffer::new(capacity)
+        Self::with_capacity_frames(capacity / 2)
+    }
+    pub fn with_capacity_frames(frames: usize) -> (AudioProducer, AudioConsumer) {
+        RingBuffer::new(frames)
     }
 }
 
-/// Helper function to write audio slice into producer, dropping oldest or ignoring if full
 pub fn push_samples(producer: &mut AudioProducer, samples: &[f32]) -> usize {
     let mut written = 0;
-    for &s in samples {
-        if producer.push(s).is_err() {
+    for &pair in samples.as_chunks::<2>().0 {
+        if producer.push(pair).is_err() {
             // Buffer full, drop remaining
             break;
         }
-        written += 1;
+        written += 2;
     }
     written
 }
@@ -29,10 +31,10 @@ pub fn push_samples(producer: &mut AudioProducer, samples: &[f32]) -> usize {
 /// Helper function to read samples into a destination buffer
 pub fn pop_samples(consumer: &mut AudioConsumer, out: &mut [f32]) -> usize {
     let mut read = 0;
-    for sample in out.iter_mut() {
-        if let Ok(s) = consumer.pop() {
-            *sample = s;
-            read += 1;
+    for pair in out.as_chunks_mut::<2>().0 {
+        if let Ok(frame) = consumer.pop() {
+            pair.copy_from_slice(&frame);
+            read += 2;
         } else {
             break;
         }

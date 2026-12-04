@@ -21,25 +21,56 @@ impl Default for TrackSettings {
 
 pub struct Mixer;
 
+#[derive(Default)]
+pub(crate) struct GainRamp {
+    current: [f32; 2],
+    target: [f32; 2],
+    remaining: usize,
+}
+
+impl GainRamp {
+    pub fn apply(&mut self, audio: &mut [f32], target: [f32; 2], duration: usize) {
+        if self.target != target {
+            self.target = target;
+            self.remaining = duration.max(1);
+        }
+        for frame in audio.as_chunks_mut::<2>().0 {
+            for (channel, sample) in frame.iter_mut().enumerate() {
+                if self.remaining > 0 {
+                    self.current[channel] +=
+                        (target[channel] - self.current[channel]) / self.remaining as f32;
+                }
+                *sample *= self.current[channel];
+            }
+            self.remaining = self.remaining.saturating_sub(1);
+        }
+    }
+}
+
 impl Mixer {
+    pub fn gains(settings: &TrackSettings, mono: bool) -> [f32; 2] {
+        if settings.mute {
+            return [0.0; 2];
+        }
+        let pan = settings.pan.clamp(-1.0, 1.0);
+        if mono {
+            let angle = (pan + 1.0) * std::f32::consts::FRAC_PI_4;
+            [angle.cos() * settings.gain, angle.sin() * settings.gain]
+        } else {
+            [
+                settings.gain * (1.0 - pan.max(0.0)),
+                settings.gain * (1.0 + pan.min(0.0)),
+            ]
+        }
+    }
     /// Mix an input stereo buffer into master stereo buffer with track settings
     /// Uses true Equal-Power sinusoidal pan law (-3dB at center)
-    pub fn mix_track(
-        master: &mut [f32],
-        track_samples: &[f32],
-        settings: &TrackSettings,
-    ) {
+    pub fn mix_track(master: &mut [f32], track_samples: &[f32], settings: &TrackSettings) {
         if settings.mute || settings.gain <= 0.0 {
             return;
         }
 
-        let gain = settings.gain;
-        // Equal-power sinusoidal pan law
-        // pan in [-1.0, 1.0] -> angle in [0.0, PI / 2.0]
-        let pan = settings.pan.clamp(-1.0, 1.0);
-        let angle = (pan + 1.0) * 0.25 * std::f32::consts::PI;
-        let left_gain = gain * angle.cos();
-        let right_gain = gain * angle.sin();
+        let [left_gain, right_gain] = Self::gains(settings, true);
 
         let frames = master.len().min(track_samples.len()) / 2;
         for i in 0..frames {
@@ -91,8 +122,8 @@ mod tests {
 
         Mixer::mix_track(&mut master, &track, &settings);
         // Center pan should have ~0.7071 on both L and R
-        assert!((master[0] - 0.7071).abs() < 0.01);
-        assert!((master[1] - 0.7071).abs() < 0.01);
+        assert!((master[0] - std::f32::consts::FRAC_1_SQRT_2).abs() < 0.01);
+        assert!((master[1] - std::f32::consts::FRAC_1_SQRT_2).abs() < 0.01);
     }
 
     #[test]

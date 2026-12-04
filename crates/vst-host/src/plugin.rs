@@ -1,21 +1,28 @@
+use parking_lot::Mutex;
 use std::path::Path;
+use std::sync::Arc;
+
+pub trait BlockProcessor: Send {
+    fn process(&mut self, inputs: &[&[f32]], outputs: &mut [&mut [f32]], frames: usize);
+}
+pub type SharedProcessor = Arc<Mutex<dyn BlockProcessor>>;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PluginRect {
-    pub top: i16,
-    pub left: i16,
-    pub bottom: i16,
-    pub right: i16,
+    pub top: i32,
+    pub left: i32,
+    pub bottom: i32,
+    pub right: i32,
 }
 
 impl PluginRect {
     pub fn width(&self) -> i32 {
-        (self.right - self.left) as i32
+        self.right.saturating_sub(self.left)
     }
 
     pub fn height(&self) -> i32 {
-        (self.bottom - self.top) as i32
+        self.bottom.saturating_sub(self.top)
     }
 }
 
@@ -37,6 +44,9 @@ pub trait PluginInstance: Send + 'static {
 
     /// Process an audio block: input and output are pointers/slices of channel buffers
     fn process(&mut self, inputs: &[&[f32]], outputs: &mut [&mut [f32]], frames: usize);
+    fn realtime(&self) -> Option<SharedProcessor> {
+        None
+    }
 
     /// Check if the plugin has a custom GUI editor
     fn has_editor(&self) -> bool;
@@ -49,6 +59,11 @@ pub trait PluginInstance: Send + 'static {
 
     /// Close the GUI editor
     fn close_editor(&mut self);
+    fn editor_scale(&mut self, _scale: f32) {}
+    fn editor_idle(&mut self) {}
+    fn save_controller_parameters(&self) -> bool {
+        false
+    }
 
     /// Is the plugin currently bypassed?
     fn is_bypassed(&self) -> bool;

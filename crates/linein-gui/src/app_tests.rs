@@ -537,7 +537,10 @@ fn keyboard_can_pick_both_ends_and_open_effects() {
         (&original, &replacement.id)
     );
     screen.activate(&mut app, "设置");
-    screen.activate(&mut app, "常规");
+    assert!(app.settings_tab == SettingsTab::General);
+    assert!(screen.pos("常规").x < screen.pos("音频").x);
+    assert!(screen.pos("音频").x < screen.pos("插件目录").x);
+    screen.pos(concat!("LineIn Player v", env!("CARGO_PKG_VERSION")));
     screen.activate(&mut app, "退出应用");
     assert!(app.quitting);
 }

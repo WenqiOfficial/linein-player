@@ -2,7 +2,14 @@
 
 Windows 桌面音频监听与 VST 效果宿主。麦克风、线路输入和 WASAPI 桌面回环可混入同一条立体声总线，经过效果链和总音量后，同时送往耳机、扬声器或虚拟音频端点。
 
+[![Windows x64 CI](https://github.com/WenqiOfficial/linein-player/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/WenqiOfficial/linein-player/actions/workflows/ci.yml)
+[下载 Windows x64 便携版](https://github.com/WenqiOfficial/linein-player/releases/latest) · [版本记录](CHANGELOG.md)
+
+![宽窗调音台，显示输入、VST 效果链、输出和总线](docs/screenshots/workspace.png)
+
 ## 开始监听
+
+从发布页下载 Windows x64 ZIP，解压后运行 `linein-gui.exe`。
 
 1. 点「添加输入」，搜索并选择麦克风或桌面回环。选择「跟随系统」会跟随 Windows 默认端点，选择具体设备会固定到该端点。
 2. 点「添加输出」，选监听耳机。点「监听」启动，灯亮时再点一次即可停止。输入、输出都收到设备回调后，顶部显示「监听中」。
@@ -11,6 +18,15 @@ Windows 桌面音频监听与 VST 效果宿主。麦克风、线路输入和 WAS
 宽窗并排显示输入、效果链和输出，窄窗可切到「线路」页。滚出视口的设备线路汇总到对应的上边缘或下边缘。总线用两根并行线表示效果链发送和返回。线路颜色随音频电平变化，「设置 → 常规 → 界面动画」的「丰富」同时显示恒速光点。光点用 300 毫秒渐显，信号结束约两秒后用 300 毫秒渐隐。「偏少」仅保留线路颜色变化。
 
 左键或右键点击音量、声像和混合比例的数字即可输入，`Enter` 确认，`Esc` 取消。总音量和启停按钮始终可见。设备离线时可从原轨道重试或换设备，移除后可撤销。「轨道详情」可查看完整名称、声道对、设备实际采样率、回调帧数和队列计数。
+
+<details>
+<summary>紧凑线路页与设备选择器</summary>
+
+![窄窗线路页，显示设备、总线和效果链连接](docs/screenshots/wiring.png)
+
+![新建输入时的设备搜索和选择](docs/screenshots/picker.png)
+
+</details>
 
 ## 音频与效果
 
@@ -26,9 +42,11 @@ Windows 桌面音频监听与 VST 效果宿主。麦克风、线路输入和 WAS
 
 启用「关闭窗口时保留在托盘」后，点托盘图标可返回主窗口。托盘菜单可切换总静音或退出。「设置 → 常规 → 退出应用」会等待待写配置落盘。
 
+在「设置 → 常规」可查看当前版本。
+
 ## 编译与验证
 
-使用 Windows x64、Rust MSVC 工具链和 Visual Studio C++ 构建工具。本轮验证使用 `rustc 1.100.0` 与仓库中的 `Cargo.lock`。
+使用 Windows x64、Rustup、MSVC 和 Windows SDK。Rust 版本由 `rust-toolchain.toml` 固定，依赖按 `Cargo.lock` 安装。
 
 ```powershell
 cargo build --release --workspace --locked
@@ -46,3 +64,5 @@ cargo test --workspace --locked
 | `linein-gui` | egui 工作区、设备与效果选择器、会话持久化、托盘和设置 |
 
 本机已开流验证 WO Mic → Fosi SK02 / ToDesk 双输出、Voicemeeter 六声道回环，并运行 Steinberg AGain 和 iZotope Insight 2。真机采样格式、漂移仿真、水位、插件实测、复现命令及外部联测条件详见[改进与验收记录](docs/gui-audio-roadmap.md)。
+
+维护者可参阅[发布流程](docs/releasing.md)。

@@ -61,6 +61,14 @@ enum Dialog {
     Presets,
     Settings,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingsTab {
+    General,
+    Audio,
+    Plugins,
+}
+
 enum Removed {
     Track(usize, RouteTrack),
     Effect(usize, PluginSlot),
@@ -88,7 +96,7 @@ pub struct LineInApp {
     scanning: bool,
     presets: Vec<(String, PathBuf)>,
     preset_name: String,
-    settings_tab: usize,
+    settings_tab: SettingsTab,
     draft_format: (u32, usize),
     message: Option<String>,
     undo: Option<Removed>,
@@ -161,7 +169,7 @@ impl LineInApp {
             scanning: false,
             presets: vec![],
             preset_name: String::new(),
-            settings_tab: 0,
+            settings_tab: SettingsTab::General,
             draft_format: format,
             message: None,
             undo: None,

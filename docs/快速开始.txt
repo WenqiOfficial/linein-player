@@ -1,0 +1,9 @@
+LineIn Player · Windows x64
+
+1. 解压 ZIP 中的文件。
+2. 启动 linein-gui.exe。
+3. 添加输入与输出，点击「监听」。桌面回环建议送往另一个输出端点。
+
+「设置 → 常规」可查看当前版本。
+会话与效果链预设默认保存在 %APPDATA%\linein-player。
+VST 插件需另行安装，位数与程序匹配。

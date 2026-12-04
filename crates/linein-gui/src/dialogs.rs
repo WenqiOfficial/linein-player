@@ -284,9 +284,13 @@ impl LineInApp {
     }
     fn settings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.horizontal(|ui| {
-            for (index, title) in ["音频", "插件目录", "常规"].into_iter().enumerate() {
-                let tab = ui.selectable_value(&mut self.settings_tab, index, title);
-                if self.focus_search && self.settings_tab == index {
+            for (section, title) in [
+                (SettingsTab::General, "常规"),
+                (SettingsTab::Audio, "音频"),
+                (SettingsTab::Plugins, "插件目录"),
+            ] {
+                let tab = ui.selectable_value(&mut self.settings_tab, section, title);
+                if self.focus_search && self.settings_tab == section {
                     tab.request_focus();
                     self.focus_search = false;
                 }
@@ -294,7 +298,7 @@ impl LineInApp {
         });
         ui.separator();
         match self.settings_tab {
-            0 => {
+            SettingsTab::Audio => {
                 egui::ComboBox::from_label("引擎采样率")
                     .selected_text(format!("{} Hz", self.draft_format.0))
                     .show_ui(ui, |ui| {
@@ -353,7 +357,7 @@ impl LineInApp {
                     ui.small(message);
                 }
             }
-            1 => {
+            SettingsTab::Plugins => {
                 if ui
                     .checkbox(&mut self.config.enable_system_vst_dirs, "扫描系统插件目录")
                     .changed()
@@ -394,7 +398,8 @@ impl LineInApp {
                     ui.colored_label(Theme::SOLO_AMBER, error);
                 }
             }
-            _ => {
+            SettingsTab::General => {
+                ui.label(concat!("LineIn Player v", env!("CARGO_PKG_VERSION")));
                 ui.horizontal(|ui| {
                     ui.label("界面动画");
                     for (animation, label) in

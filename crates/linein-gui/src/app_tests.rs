@@ -866,6 +866,7 @@ fn native_tray_hide_mute_restore_and_quit() {
         }
     });
     let options = eframe::NativeOptions {
+        wgpu_options: crate::dx12_options(),
         viewport: egui::ViewportBuilder::default()
             .with_title(title)
             .with_inner_size([680.0, 600.0]),
@@ -966,6 +967,7 @@ fn native_silent_meter_render_load() {
     }
 
     let options = eframe::NativeOptions {
+        wgpu_options: crate::dx12_options(),
         viewport: egui::ViewportBuilder::default().with_inner_size([1280.0, 800.0]),
         persist_window: false,
         event_loop_builder: Some(Box::new(|builder| {
@@ -1078,6 +1080,7 @@ fn native_unfocused_meter_cadence() {
     }
 
     let options = eframe::NativeOptions {
+        wgpu_options: crate::dx12_options(),
         viewport: egui::ViewportBuilder::default()
             .with_position([250.0, 100.0])
             .with_inner_size([680.0, 600.0]),
@@ -1208,6 +1211,7 @@ fn native_workspace_frames() {
         }
     }
     let options = eframe::NativeOptions {
+        wgpu_options: crate::dx12_options(),
         viewport: egui::ViewportBuilder::default().with_inner_size([1280.0, 800.0]),
         persist_window: false,
         event_loop_builder: Some(Box::new(|builder| {

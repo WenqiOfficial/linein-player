@@ -6,7 +6,7 @@ edition = "2021"
 [dependencies]
 linein-core = { path = "../linein-core" }
 vst-host = { path = "../vst-host" }
-eframe = "0.29"
+eframe = { version = "0.29", features = ["wgpu"] }
 tray-icon = "0.19"
 raw-window-handle = "0.6"
 rfd = "0.15"
@@ -25,12 +25,15 @@ winit = "0.30"
 
 [target.'cfg(windows)'.dependencies]
 memmap2 = "0.9"
+wgpu = { version = "22.1", default-features = false, features = ["dx12"] }
 
 [target.'cfg(windows)'.dependencies.windows-sys]
 version = "0.59"
 features = [
+    "Win32_Devices_HumanInterfaceDevice",
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
+    "Win32_UI_Input",
     "Win32_UI_WindowsAndMessaging",
     "Win32_System_Console",
     "Win32_System_Com",

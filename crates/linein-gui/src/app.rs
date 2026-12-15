@@ -1,5 +1,6 @@
 use crate::{
     config::{Animation, AppConfig, ConfigManager, TrackConfig},
+    debug_log::FrameLog,
     inventory::{Background, Catalog, Event, Work},
     meter_refresh::MeterRefresh,
     patchbay::{BusSignals, Jack, Patchbay, Signal},
@@ -97,6 +98,7 @@ pub struct LineInApp {
     presets: Vec<(String, PathBuf)>,
     preset_name: String,
     settings_tab: SettingsTab,
+    renderer: eframe::Renderer,
     draft_format: (u32, usize),
     message: Option<String>,
     undo: Option<Removed>,
@@ -106,10 +108,12 @@ pub struct LineInApp {
     auto_start_pending: bool,
     editor_was_open: bool,
     last_muted: Option<bool>,
+    frame_log: Option<FrameLog>,
 }
 
 impl LineInApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, debug: bool) -> Self {
+        let frame_log = debug.then(|| FrameLog::new(cc));
         Theme::apply(&cc.egui_ctx);
         let config = ConfigManager::load_at(&ConfigManager::config_file());
         let error = config
@@ -117,6 +121,12 @@ impl LineInApp {
             .err()
             .map(|error| format!("配置读取失败 · {error}"));
         let mut app = Self::from_config(config.unwrap_or_default());
+        app.renderer = if cc.gl.is_some() {
+            eframe::Renderer::Glow
+        } else {
+            eframe::Renderer::Wgpu
+        };
+        app.frame_log = frame_log;
         app.message = error;
         app.tray = Some(SystemTray::new(cc));
         app.background = Some(Background::new(cc.egui_ctx.clone()));
@@ -170,6 +180,7 @@ impl LineInApp {
             presets: vec![],
             preset_name: String::new(),
             settings_tab: SettingsTab::General,
+            renderer: eframe::Renderer::default(),
             draft_format: format,
             message: None,
             undo: None,
@@ -178,6 +189,7 @@ impl LineInApp {
             hidden_to_tray: false,
             editor_was_open: false,
             last_muted: None,
+            frame_log: None,
         };
         app.publish_chain();
         app
@@ -1189,7 +1201,7 @@ impl LineInApp {
 }
 
 impl eframe::App for LineInApp {
-    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.events();
         let available_tray = self.tray.as_ref().is_some_and(SystemTray::available);
         if ctx.input(|input| input.viewport().close_requested())
@@ -1221,7 +1233,12 @@ impl eframe::App for LineInApp {
                 }
             }
         }
-        if !self.hidden_to_tray && !ctx.input(|input| input.viewport().minimized.unwrap_or(false)) {
+        let minimized = ctx.input(|input| input.viewport().minimized.unwrap_or(false));
+        let drawing = !self.hidden_to_tray && !minimized;
+        if let Some(frame_log) = &mut self.frame_log {
+            frame_log.update(ctx, frame, minimized, drawing, self.engine.requested());
+        }
+        if drawing {
             self.draw(ctx);
             if self.engine.requested() {
                 ctx.request_repaint_after(Duration::from_millis(250));

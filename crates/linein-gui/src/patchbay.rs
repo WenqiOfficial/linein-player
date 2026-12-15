@@ -4,8 +4,8 @@ use crate::{
     theme::AudioTheme as Theme,
 };
 use eframe::egui::{
-    epaint::CubicBezierShape, pos2, vec2, Align2, Color32, FontId, Painter, Pos2, Rect, Sense,
-    Stroke, Ui,
+    epaint::{CubicBezierShape, PathStroke},
+    pos2, vec2, Align2, Color32, FontId, Painter, Pos2, Rect, Sense, Stroke, Ui,
 };
 use linein_core::mixer::TrackSettings;
 use std::{
@@ -20,9 +20,10 @@ const DORMANT: Color32 = Color32::from_rgb(82, 95, 107);
 const SEND: Color32 = Color32::from_rgb(125, 199, 173);
 const RETURN: Color32 = Color32::from_rgb(230, 186, 111);
 const SOCKET_RADIUS: f32 = 5.0;
+const CABLE_WIDTH: f32 = 1.8;
 const DOT_SPEED: f64 = 66.0;
 const DOT_SPACING: f32 = 68.0;
-const DOT_FADE: Duration = Duration::from_millis(300);
+const FADE: Duration = Duration::from_millis(300);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Signal {
@@ -35,14 +36,6 @@ impl Signal {
         self.enabled |= signal.enabled;
         self.flow.level = self.flow.level.max(signal.flow.level);
         self.flow.moving |= signal.flow.moving;
-    }
-
-    fn ink(self, color: Color32) -> Color32 {
-        if self.enabled {
-            color.gamma_multiply(0.55 + 0.43 * self.flow.level as f32 / SEGMENTS as f32)
-        } else {
-            DORMANT
-        }
     }
 }
 
@@ -125,6 +118,8 @@ enum CableId {
 enum BusCable {
     Inlet,
     Outlet,
+    Send,
+    Return,
 }
 
 #[derive(Default)]
@@ -152,7 +147,7 @@ impl EffectLayout {
 struct EffectRails {
     send: Pos2,
     returned: Pos2,
-    signals: [Signal; 2],
+    styles: [CableStyle; 2],
     inlet_length: f32,
 }
 
@@ -162,8 +157,7 @@ impl EffectRails {
             painter,
             CableId::EffectGap(index, false),
             straight(pos2(self.send.x, gap.start), pos2(self.send.x, gap.end)),
-            self.signals[0],
-            SEND,
+            self.styles[0],
             self.send.y - gap.start - self.inlet_length,
         );
         cables.paint(
@@ -173,8 +167,7 @@ impl EffectRails {
                 pos2(self.returned.x, gap.end),
                 pos2(self.returned.x, gap.start),
             ),
-            self.signals[1],
-            RETURN,
+            self.styles[1],
             gap.end - self.returned.y,
         );
     }
@@ -189,7 +182,7 @@ impl CablePath {
     fn new(points: [Pos2; 4]) -> Self {
         let mut previous = points[0];
         let mut distance = 0.0;
-        let samples = curve(points, 0.0, Color32::TRANSPARENT)
+        let samples = curve(points, Stroke::NONE)
             .flatten(Some(0.3))
             .into_iter()
             .map(|point| {
@@ -218,35 +211,84 @@ impl CablePath {
 }
 
 #[derive(Default)]
-struct DotOpacity {
+struct Fade {
     from: f32,
-    visible: bool,
+    target: f32,
     started_at: f64,
 }
 
-impl DotOpacity {
-    fn update(&mut self, time: f64, visible: bool) -> f32 {
-        let progress = ((time - self.started_at) / DOT_FADE.as_secs_f64()).clamp(0.0, 1.0) as f32;
-        let eased = progress * progress * (3.0 - 2.0 * progress);
-        let target = if self.visible { 1.0 } else { 0.0 };
-        let opacity = self.from + (target - self.from) * eased;
-        if visible != self.visible {
-            self.from = opacity;
-            self.visible = visible;
+impl Fade {
+    fn steady(value: f32) -> Self {
+        Self {
+            from: value,
+            target: value,
+            started_at: 0.0,
+        }
+    }
+
+    fn opacity(&mut self, time: f64, visible: bool) -> f32 {
+        self.update(time, f32::from(visible), |progress| {
+            progress * progress * (3.0 - 2.0 * progress)
+        })
+    }
+
+    fn update(&mut self, time: f64, target: f32, ease: impl FnOnce(f32) -> f32) -> f32 {
+        let mut value = self.target;
+        if self.from != self.target {
+            let progress = ((time - self.started_at) / FADE.as_secs_f64()).clamp(0.0, 1.0) as f32;
+            if progress < 1.0 {
+                value = self.from + (self.target - self.from) * ease(progress);
+            } else {
+                self.from = self.target;
+            }
+        }
+        if target != self.target {
+            self.from = value;
+            self.target = target;
             self.started_at = time;
         }
-        opacity
+        value
+    }
+}
+
+struct CableTint {
+    connection: Fade,
+    level: Fade,
+    seen: u64,
+}
+
+#[derive(Clone, Copy)]
+struct CableStyle {
+    start: Color32,
+    end: Color32,
+    accent: Color32,
+    moving: bool,
+}
+
+impl CableStyle {
+    fn stroke(self, from: Pos2, to: Pos2) -> PathStroke {
+        let direction = to - from;
+        let length_squared = direction.length_sq();
+        if self.start == self.end || length_squared < 1.0 {
+            return PathStroke::new(CABLE_WIDTH, self.end);
+        }
+        let axis = direction / length_squared;
+        PathStroke::new_uv(CABLE_WIDTH, move |_, point| {
+            let position = (point - from).dot(axis).clamp(0.0, 1.0);
+            self.start.lerp_to_gamma(self.end, position)
+        })
     }
 }
 
 struct AnimatedCable {
     path: CablePath,
-    dots: DotOpacity,
+    dots: Fade,
     seen: u64,
 }
 
 #[derive(Default)]
 struct Cables {
+    tints: HashMap<CableId, CableTint>,
     paths: HashMap<CableId, AnimatedCable>,
     frame: u64,
     time: f64,
@@ -264,22 +306,58 @@ impl Cables {
         self.animated = false;
     }
 
+    fn style(&mut self, id: CableId, signal: Signal, accent: Color32) -> CableStyle {
+        let target = signal.flow.level as f32 / SEGMENTS as f32;
+        let tint = self.tints.entry(id).or_insert_with(|| CableTint {
+            connection: Fade::steady(f32::from(signal.enabled)),
+            level: Fade::steady(target),
+            seen: self.frame,
+        });
+        tint.seen = self.frame;
+        let connection = tint.connection.opacity(self.time, signal.enabled);
+        if connection == 0.0 {
+            tint.level = Fade::steady(target);
+        }
+        let level = tint
+            .level
+            .update(self.time, target, |progress| 1.0 - (1.0 - progress).powi(3));
+        if !signal.enabled {
+            tint.level = Fade::steady(level);
+        }
+        let shades = |level: f32| {
+            let brightness = 0.55 + 0.43 * level;
+            [
+                accent.gamma_multiply(brightness * 0.78),
+                accent.gamma_multiply(brightness),
+            ]
+        };
+        let colors = shades(level);
+        self.animated |= connection != tint.connection.target
+            || (signal.enabled && level != target && colors != shades(target));
+        let [start, end] = colors.map(|color| DORMANT.lerp_to_gamma(color, connection));
+        CableStyle {
+            start,
+            end,
+            accent,
+            moving: signal.enabled && signal.flow.moving,
+        }
+    }
+
     fn paint(
         &mut self,
         painter: &Painter,
         id: CableId,
         points: [Pos2; 4],
-        signal: Signal,
-        color: Color32,
+        style: CableStyle,
         phase: f32,
     ) {
         let bounds = Rect::from_points(&points).expand(SOCKET_RADIUS);
         if !painter.clip_rect().intersects(bounds) {
             return;
         }
-        painter.add(curve(points, 4.6, SHADOW));
-        painter.add(curve(points, 1.8, signal.ink(color)));
-        let visible = self.rich && signal.enabled && signal.flow.moving;
+        painter.add(curve(points, Stroke::new(4.6_f32, SHADOW)));
+        painter.add(curve(points, style.stroke(points[0], points[3])));
+        let visible = self.rich && style.moving;
         if !visible && self.paths.is_empty() {
             return;
         }
@@ -287,12 +365,12 @@ impl Cables {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) if visible => entry.insert(AnimatedCable {
                 path: CablePath::new(points),
-                dots: DotOpacity::default(),
+                dots: Fade::default(),
                 seen: self.frame,
             }),
             _ => return,
         };
-        let opacity = cable.dots.update(self.time, visible);
+        let opacity = cable.dots.opacity(self.time, visible);
         if !visible && opacity <= 0.0 {
             return;
         }
@@ -306,15 +384,18 @@ impl Cables {
         }
         let path = &cable.path;
         let mut distance = (self.travel + phase).rem_euclid(DOT_SPACING);
+        let halo = style.accent.gamma_multiply(0.30 * opacity);
+        let core = Theme::TEXT_PRIMARY.gamma_multiply(opacity);
         while distance < path.length() {
             let point = path.at(distance);
-            painter.circle_filled(point, 3.6, color.gamma_multiply(0.30 * opacity));
-            painter.circle_filled(point, 1.9, Theme::TEXT_PRIMARY.gamma_multiply(opacity));
+            painter.circle_filled(point, 3.6, halo);
+            painter.circle_filled(point, 1.9, core);
             distance += DOT_SPACING;
         }
     }
 
     fn finish(&mut self) -> Option<Duration> {
+        self.tints.retain(|_, tint| tint.seen == self.frame);
         self.paths.retain(|_, path| path.seen == self.frame);
         self.animated.then_some(INTERVAL)
     }
@@ -445,18 +526,22 @@ fn draw_route(cables: &mut Cables, painter: &Painter, hub: &Hub, jack: Jack, id:
         (terminal, jack.position)
     };
     let bend = ((to.x - from.x).abs() * 0.55).clamp(3.0, 40.0);
+    let style = cables.style(id, jack.signal, color);
     cables.paint(
         painter,
         id,
         [from, from + vec2(bend, 0.0), to - vec2(bend, 0.0), to],
-        jack.signal,
-        color,
+        style,
         match id {
             CableId::Jack(_, lane) => (lane % 5) as f32 * 7.0,
             _ => 0.0,
         },
     );
-    socket(painter, jack.position, jack.signal.ink(color));
+    socket(
+        painter,
+        jack.position,
+        if jack.input { style.start } else { style.end },
+    );
 }
 
 fn draw_bus(cables: &mut Cables, ui: &Ui, hub: &Hub, effects: &EffectLayout, bus: BusSignals) {
@@ -490,49 +575,50 @@ fn draw_bus(cables: &mut Cables, ui: &Ui, hub: &Hub, effects: &EffectLayout, bus
     };
     let send = lower_edge - vec2(spacing, 0.0);
     let returned = lower_edge + vec2(spacing, 0.0);
+    let [send_signal, return_signal] = if bus.processing {
+        [bus.send, bus.returned]
+    } else {
+        [Signal::default(); 2]
+    };
+    let send_style = cables.style(CableId::Bus(BusCable::Send), send_signal, SEND);
+    let return_style = cables.style(CableId::Bus(BusCable::Return), return_signal, RETURN);
     let rails = EffectRails {
         send,
         returned,
-        signals: if bus.processing {
-            [bus.send, bus.returned]
-        } else {
-            [Signal::default(); 2]
-        },
+        styles: [send_style, return_style],
         inlet_length: send.x - hub.inlet.x + send.y - hub.inlet.y,
     };
     if let Some(rack) = hub.compact_rack {
         let entry = rack.top() + 1.0;
         rails.paint_gap(cables, painter, 0, send.y..entry);
-        socket(painter, pos2(send.x, entry), rails.signals[0].ink(SEND));
-        socket(
-            painter,
-            pos2(returned.x, entry),
-            rails.signals[1].ink(RETURN),
-        );
+        socket(painter, pos2(send.x, entry), send_style.end);
+        socket(painter, pos2(returned.x, entry), return_style.start);
     } else {
         for (index, gap) in effects.gaps(lower_edge.y) {
             rails.paint_gap(cables, painter, index, gap);
         }
     }
-    socket(painter, send, rails.signals[0].ink(SEND));
-    socket(painter, returned, rails.signals[1].ink(RETURN));
+    socket(painter, send, send_style.start);
+    socket(painter, returned, return_style.end);
 
     let inlet_contact = pos2(hub.plate.left() + 6.0, hub.inlet.y);
     let outlet_contact = pos2(hub.plate.right() - 6.0, hub.outlet.y);
+    let inlet = CableId::Bus(BusCable::Inlet);
+    let outlet = CableId::Bus(BusCable::Outlet);
+    let inlet_style = cables.style(inlet, bus.send, SEND);
+    let outlet_style = cables.style(outlet, bus.output, RETURN);
     cables.paint(
         painter,
-        CableId::Bus(BusCable::Inlet),
+        inlet,
         straight(hub.inlet, inlet_contact),
-        bus.send,
-        SEND,
+        inlet_style,
         0.0,
     );
     cables.paint(
         painter,
-        CableId::Bus(BusCable::Outlet),
+        outlet,
         straight(outlet_contact, hub.outlet),
-        bus.output,
-        RETURN,
+        outlet_style,
         if bus.processing {
             -(outlet_contact.x - returned.x + returned.y - outlet_contact.y)
         } else {
@@ -540,10 +626,10 @@ fn draw_bus(cables: &mut Cables, ui: &Ui, hub: &Hub, effects: &EffectLayout, bus
         },
     );
     for (position, ink) in [
-        (hub.inlet, bus.send.ink(SEND)),
-        (hub.outlet, bus.output.ink(RETURN)),
-        (inlet_contact, bus.send.ink(SEND)),
-        (outlet_contact, bus.output.ink(RETURN)),
+        (hub.inlet, inlet_style.start),
+        (hub.outlet, outlet_style.end),
+        (inlet_contact, inlet_style.end),
+        (outlet_contact, outlet_style.start),
     ] {
         socket(painter, position, ink);
     }
@@ -553,13 +639,8 @@ fn straight(from: Pos2, to: Pos2) -> [Pos2; 4] {
     [from, from.lerp(to, 1.0 / 3.0), from.lerp(to, 2.0 / 3.0), to]
 }
 
-fn curve(points: [Pos2; 4], width: f32, color: Color32) -> CubicBezierShape {
-    CubicBezierShape::from_points_stroke(
-        points,
-        false,
-        Color32::TRANSPARENT,
-        Stroke::new(width, color),
-    )
+fn curve(points: [Pos2; 4], stroke: impl Into<PathStroke>) -> CubicBezierShape {
+    CubicBezierShape::from_points_stroke(points, false, Color32::TRANSPARENT, stroke)
 }
 
 fn faceplate(painter: &Painter, plate: Rect) {
@@ -660,15 +741,43 @@ mod tests {
 
     #[test]
     fn dot_transition_reverses_from_current_opacity_and_takes_300_ms() {
-        let mut dots = DotOpacity::default();
-        assert_eq!(dots.update(0.0, true), 0.0);
-        assert_eq!(dots.update(0.15, false), 0.5);
-        assert_eq!(dots.update(0.30, true), 0.25);
-        assert!(dots.update(0.57, true) < 1.0);
-        assert_eq!(dots.update(0.60, true), 1.0);
-        assert_eq!(dots.update(0.60, false), 1.0);
-        assert!(dots.update(0.87, false) > 0.0);
-        assert_eq!(dots.update(0.90, false), 0.0);
+        let mut dots = Fade::default();
+        assert_eq!(dots.opacity(0.0, true), 0.0);
+        assert_eq!(dots.opacity(0.15, false), 0.5);
+        assert_eq!(dots.opacity(0.30, true), 0.25);
+        assert!(dots.opacity(0.57, true) < 1.0);
+        assert_eq!(dots.opacity(0.60, true), 1.0);
+        assert_eq!(dots.opacity(0.60, false), 1.0);
+        assert!(dots.opacity(0.87, false) > 0.0);
+        assert_eq!(dots.opacity(0.90, false), 0.0);
+    }
+
+    #[test]
+    fn reduced_mode_fades_cable_colors_and_stops_repainting_when_settled() {
+        let mut cables = Cables::default();
+        let mut frame = |time, signal| {
+            cables.begin(time, Animation::Reduced);
+            let style = cables.style(CableId::Jack(true, 0), signal, SEND);
+            (style.start, style.end, cables.finish())
+        };
+        let muted = Signal::default();
+        let loud = signal(SEGMENTS, true);
+        let quiet = signal(0, false);
+        assert_eq!(frame(0.0, muted), (DORMANT, DORMANT, None));
+        assert_eq!(frame(0.1, loud), (DORMANT, DORMANT, Some(INTERVAL)));
+        let half = frame(0.25, loud);
+        let full = frame(0.4, loud);
+        assert!(full.0.g() < full.1.g());
+        assert_eq!(half.1, DORMANT.lerp_to_gamma(full.1, 0.5));
+        assert_eq!(full.2, None);
+        assert_eq!(frame(0.5, quiet).1, full.1);
+        let falling = frame(0.53, quiet);
+        assert!(falling.1.g() < full.1.g());
+        assert_eq!(frame(0.53, loud), falling);
+        assert_eq!(frame(0.83, loud), full);
+        assert_eq!(frame(1.0, muted).1, full.1);
+        assert_eq!(frame(1.15, muted), half);
+        assert_eq!(frame(1.3, muted), (DORMANT, DORMANT, None));
     }
 
     #[test]

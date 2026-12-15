@@ -100,6 +100,7 @@ pub struct LineInApp {
     settings_tab: SettingsTab,
     renderer: eframe::Renderer,
     draft_format: (u32, usize),
+    format_error: Option<String>,
     message: Option<String>,
     undo: Option<Removed>,
     dirty: Option<Instant>,
@@ -182,6 +183,7 @@ impl LineInApp {
             settings_tab: SettingsTab::General,
             renderer: eframe::Renderer::default(),
             draft_format: format,
+            format_error: None,
             message: None,
             undo: None,
             dirty: None,
@@ -324,6 +326,7 @@ impl LineInApp {
     fn open(&mut self, dialog: Dialog) {
         if dialog == Dialog::Settings {
             self.draft_format = (self.config.master_sample_rate, self.config.buffer_size);
+            self.format_error = None;
         }
         if dialog == Dialog::Presets {
             self.work(Work::Presets);
@@ -456,12 +459,14 @@ impl LineInApp {
                         transport != EngineState::Ready,
                     );
                     let clicked = match (requested, transport) {
-                        (false, EngineState::NeedsInput) => {
-                            dialog_button(ui.button("添加输入"), &mut self.dialog_opener)
-                        }
-                        (false, EngineState::NeedsOutput) => {
-                            dialog_button(ui.button("添加输出"), &mut self.dialog_opener)
-                        }
+                        (false, EngineState::NeedsInput) => dialog_button(
+                            ui.add(Theme::button("添加输入")),
+                            &mut self.dialog_opener,
+                        ),
+                        (false, EngineState::NeedsOutput) => dialog_button(
+                            ui.add(Theme::button("添加输出")),
+                            &mut self.dialog_opener,
+                        ),
                         _ => Theme::listen_button(ui, requested).clicked(),
                     };
                     if clicked {
@@ -532,7 +537,7 @@ impl LineInApp {
                         .size(11.0)
                         .color(Theme::READOUT_INK),
                     );
-                    if self.undo.is_some() && ui.small_button("撤销移除").clicked() {
+                    if self.undo.is_some() && ui.add(Theme::button("撤销移除")).clicked() {
                         self.undo();
                     }
                     if let Some(message) = &self.message {
@@ -576,11 +581,14 @@ impl LineInApp {
                 } else {
                     ui.horizontal(|ui| {
                         for section in Section::TABS {
-                            ui.selectable_value(&mut self.tab, section, section.title());
+                            Theme::choice(ui, &mut self.tab, section, section.title(), 58.0);
                         }
                         if let Some(label) = self.tab.add().filter(|_| self.count(self.tab) > 0) {
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if dialog_button(ui.button(label), &mut self.dialog_opener) {
+                                if dialog_button(
+                                    ui.add(Theme::button(label)),
+                                    &mut self.dialog_opener,
+                                ) {
                                     self.add_action(self.tab);
                                 }
                             });
@@ -611,10 +619,10 @@ impl LineInApp {
     }
 
     fn transport_tools(&mut self, ui: &mut egui::Ui) {
-        if dialog_button(ui.button("设置"), &mut self.dialog_opener) {
+        if dialog_button(ui.add(Theme::button("设置")), &mut self.dialog_opener) {
             self.open(Dialog::Settings);
         }
-        if dialog_button(ui.button("效果链预设"), &mut self.dialog_opener) {
+        if dialog_button(ui.add(Theme::button("效果链预设")), &mut self.dialog_opener) {
             self.open(Dialog::Presets);
         }
     }
@@ -806,7 +814,10 @@ impl LineInApp {
                             if count > 0 {
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if section.add().is_some_and(|label| {
-                                        dialog_button(ui.button(label), &mut self.dialog_opener)
+                                        dialog_button(
+                                            ui.add(Theme::button(label)),
+                                            &mut self.dialog_opener,
+                                        )
                                     }) {
                                         self.add_action(section);
                                     }
@@ -910,10 +921,13 @@ impl LineInApp {
                             settings_changed = true;
                         }
                         if offline {
-                            if dialog_button(ui.button("更换设备"), &mut self.dialog_opener) {
+                            if dialog_button(
+                                ui.add(Theme::button("更换设备")),
+                                &mut self.dialog_opener,
+                            ) {
                                 replace = Some(track.key.clone());
                             }
-                            if ui.button("重试").clicked() {
+                            if ui.add(Theme::button("重试")).clicked() {
                                 self.engine.retry();
                                 if let Some(worker) = &self.background {
                                     worker.send(Work::Refresh);
@@ -1050,11 +1064,14 @@ impl LineInApp {
                         reconfigure = previous != track.options;
                         ui.horizontal(|ui| {
                             if !offline
-                                && dialog_button(ui.button("更换设备"), &mut self.dialog_opener)
+                                && dialog_button(
+                                    ui.add(Theme::button("更换设备")),
+                                    &mut self.dialog_opener,
+                                )
                             {
                                 replace = Some(track.key.clone());
                             }
-                            if ui.button("移除").clicked() {
+                            if ui.add(Theme::button("移除")).clicked() {
                                 remove = Some(index);
                             }
                         });
@@ -1128,30 +1145,30 @@ impl LineInApp {
                                 slot.update_mix();
                                 mix_changed = true;
                             }
-                            if slot.has_editor && ui.button("编辑").clicked() {
+                            if slot.has_editor && ui.add(Theme::button("编辑")).clicked() {
                                 edit = Some(index);
                             }
                             if ui
-                                .add_enabled(index > 0, egui::Button::new("↑"))
+                                .add_enabled(index > 0, Theme::button("↑").width(28.0))
                                 .on_hover_text("上移")
                                 .clicked()
                             {
                                 swap = Some((index, index - 1));
                             }
                             if ui
-                                .add_enabled(index + 1 < count, egui::Button::new("↓"))
+                                .add_enabled(index + 1 < count, Theme::button("↓").width(28.0))
                                 .on_hover_text("下移")
                                 .clicked()
                             {
                                 swap = Some((index, index + 1));
                             }
-                            if ui.button("移除").clicked() {
+                            if ui.add(Theme::button("移除")).clicked() {
                                 remove = Some(index);
                             }
                         });
                         if let Some(error) = &slot.error {
                             ui.colored_label(Theme::SOLO_AMBER, error);
-                            if ui.button("重试载入").clicked() {
+                            if ui.add(Theme::button("重试载入")).clicked() {
                                 retry = Some(index);
                             }
                         } else if Theme::draw_hardware_slider(

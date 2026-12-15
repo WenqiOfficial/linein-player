@@ -10,6 +10,117 @@ use std::sync::Arc;
 
 pub struct AudioTheme;
 
+enum ButtonKind {
+    Action,
+    List,
+    Choice(bool),
+    Lamp(Color32, bool),
+}
+
+pub struct PanelButton {
+    text: egui::WidgetText,
+    kind: ButtonKind,
+    width: Option<f32>,
+}
+
+impl PanelButton {
+    pub fn width(mut self, width: f32) -> Self {
+        self.width = Some(width);
+        self
+    }
+
+    pub fn list_row(mut self) -> Self {
+        self.kind = ButtonKind::List;
+        self
+    }
+}
+
+impl egui::Widget for PanelButton {
+    fn ui(self, ui: &mut Ui) -> egui::Response {
+        let row = matches!(self.kind, ButtonKind::List);
+        let padding = match self.kind {
+            ButtonKind::Lamp(..) => 28.0,
+            ButtonKind::Choice(_) => 12.0,
+            ButtonKind::Action if self.width.is_some_and(|width| width <= 32.0) => 6.0,
+            _ => 2.0 * ui.spacing().button_padding.x,
+        };
+        let width = if row {
+            Some(ui.available_width())
+        } else {
+            self.width
+        };
+        let truncate = width.is_some() && !matches!(self.kind, ButtonKind::Lamp(..));
+        let galley = self.text.into_galley(
+            ui,
+            Some(if truncate {
+                egui::TextWrapMode::Truncate
+            } else {
+                egui::TextWrapMode::Extend
+            }),
+            (width.unwrap_or(f32::INFINITY) - padding).max(1.0),
+            egui::TextStyle::Button,
+        );
+        let width = match width {
+            Some(width) if truncate => width,
+            _ => width.unwrap_or(28.0).max(galley.size().x + padding),
+        };
+        let size = egui::vec2(width, if row { 32.0 } else { 28.0 });
+        let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+        let enabled = ui.is_enabled();
+        response.widget_info(|| match self.kind {
+            ButtonKind::Lamp(_, active) => egui::WidgetInfo::selected(
+                egui::WidgetType::Checkbox,
+                enabled,
+                active,
+                galley.text(),
+            ),
+            ButtonKind::Choice(selected) => egui::WidgetInfo::selected(
+                egui::WidgetType::RadioButton,
+                enabled,
+                selected,
+                galley.text(),
+            ),
+            _ => egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, galley.text()),
+        });
+        if ui.is_rect_visible(rect) {
+            let selected = matches!(self.kind, ButtonKind::Choice(true));
+            let pressed = selected
+                || matches!(self.kind, ButtonKind::Lamp(_, true))
+                || response.is_pointer_button_down_on();
+            AudioTheme::button_face(ui.painter(), rect, &response, pressed);
+            let mut center = rect.center();
+            if pressed {
+                center.y += 1.0;
+            }
+            if let ButtonKind::Lamp(color, active) = self.kind {
+                AudioTheme::lamp(
+                    ui.painter(),
+                    egui::pos2(rect.left() + 11.0, center.y),
+                    4.5,
+                    color,
+                    active,
+                );
+                center.x += 7.0;
+            }
+            let mut origin = center - galley.size() * 0.5;
+            if row {
+                origin.x = rect.left() + ui.spacing().button_padding.x;
+            }
+            if selected {
+                ui.painter().galley_with_override_text_color(
+                    origin,
+                    galley,
+                    AudioTheme::SOLO_AMBER,
+                );
+            } else {
+                ui.painter()
+                    .galley(origin, galley, AudioTheme::TEXT_PRIMARY);
+            }
+        }
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    }
+}
+
 impl AudioTheme {
     pub const BG_APP: Color32 = Color32::from_rgb(27, 32, 39);
     pub const PANEL_BG: Color32 = Color32::from_rgb(43, 50, 61);
@@ -214,6 +325,37 @@ impl AudioTheme {
         );
     }
 
+    pub fn status_display(ui: &mut Ui, label: &str, value: &str) {
+        egui::Frame::none()
+            .fill(Self::DISPLAY_GLASS)
+            .stroke(Stroke::new(1.0_f32, Self::BORDER_LIGHT))
+            .inner_margin(egui::Margin::symmetric(10.0, 2.0))
+            .rounding(2.0)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(label).color(Self::TEXT_MUTED));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(RichText::new(value).monospace().color(Self::READOUT_INK));
+                    });
+                });
+            });
+    }
+
+    pub fn groove(ui: &mut Ui) {
+        let (rect, _) =
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), 2.0), Sense::hover());
+        ui.painter().hline(
+            rect.x_range(),
+            rect.top(),
+            Stroke::new(1.0_f32, Self::CARD_INNER),
+        );
+        ui.painter().hline(
+            rect.x_range(),
+            rect.top() + 1.0,
+            Stroke::new(1.0_f32, Self::CARD_HOVER),
+        );
+    }
+
     pub fn fit_name(ui: &Ui, name: &str, width: f32) -> String {
         let font = egui::TextStyle::Body.resolve(ui.style());
         let layout = ui
@@ -243,18 +385,13 @@ impl AudioTheme {
     }
 
     pub fn listen_button(ui: &mut Ui, running: bool) -> egui::Response {
-        let label = "监听";
-        let response = Self::lamp_button(
+        Self::lamp_button(
             ui,
-            RichText::new(label).strong(),
+            RichText::new("监听").strong(),
             Self::SIGNAL_GREEN,
             running,
             114.0,
-        );
-        response.widget_info(|| {
-            egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), running, label)
-        });
-        response
+        )
     }
 
     pub fn draw_hardware_fader(ui: &mut Ui, gain_db: &mut f32, width: f32) -> bool {
@@ -267,38 +404,56 @@ impl AudioTheme {
         } else {
             Self::SOLO_AMBER
         };
-        let response = Self::lamp_button(ui, RichText::new(label).size(12.0), color, active, 58.0);
-        response.widget_info(|| {
-            egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), active, label)
+        Self::lamp_button(ui, RichText::new(label).size(12.0), color, active, 58.0)
+    }
+
+    pub fn button(text: impl Into<egui::WidgetText>) -> PanelButton {
+        PanelButton {
+            text: text.into(),
+            kind: ButtonKind::Action,
+            width: None,
+        }
+    }
+
+    pub fn choice<Value: PartialEq>(
+        ui: &mut Ui,
+        current: &mut Value,
+        value: Value,
+        label: &str,
+        width: f32,
+    ) -> egui::Response {
+        let selected = *current == value;
+        let mut response = ui.add(PanelButton {
+            kind: ButtonKind::Choice(selected),
+            ..Self::button(label).width(width)
         });
+        if response.clicked() && !selected {
+            *current = value;
+            response.mark_changed();
+        }
         response
     }
 
-    fn lamp_button(
+    pub fn lamp_button(
         ui: &mut Ui,
         label: RichText,
         color: Color32,
         active: bool,
-        min_width: f32,
+        width: f32,
     ) -> egui::Response {
-        let galley = egui::WidgetText::from(label).into_galley(
-            ui,
-            Some(egui::TextWrapMode::Extend),
-            f32::INFINITY,
-            egui::TextStyle::Button,
-        );
-        let (rect, response) = ui.allocate_exact_size(
-            egui::vec2(min_width.max(galley.size().x + 28.0), 28.0),
-            Sense::click(),
-        );
-        let painter = ui.painter();
-        let pressed = active || response.is_pointer_button_down_on();
+        ui.add(PanelButton {
+            kind: ButtonKind::Lamp(color, active),
+            ..Self::button(label).width(width)
+        })
+    }
+
+    fn button_face(painter: &egui::Painter, rect: Rect, response: &egui::Response, pressed: bool) {
         painter.rect_filled(rect, 3.0, Self::DARK_EDGE);
         let face = rect.shrink(1.0);
-        let fill = if response.hovered() {
-            Self::CARD_HOVER
-        } else if pressed {
+        let fill = if pressed {
             Self::CARD_INNER
+        } else if response.hovered() {
+            Self::CARD_HOVER
         } else {
             Self::CARD_BG
         };
@@ -327,25 +482,13 @@ impl AudioTheme {
                 },
             ),
         );
-        if response.has_focus() {
-            painter.rect_stroke(rect, 3.0, Stroke::new(1.0_f32, Self::SOLO_AMBER));
+        if response.has_focus() || (pressed && response.hovered()) {
+            painter.hline(
+                face.shrink(4.0).x_range(),
+                face.bottom() - 1.5,
+                Stroke::new(1.0_f32, Self::SOLO_AMBER),
+            );
         }
-        Self::lamp(
-            painter,
-            Pos2::new(face.min.x + 10.0, face.center().y),
-            4.5,
-            color,
-            active,
-        );
-        let text_pos = Pos2::new(
-            rect.center().x + 7.0 - galley.size().x * 0.5,
-            rect.center().y - galley.size().y * 0.5,
-        );
-        response.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), galley.text())
-        });
-        painter.galley(text_pos, galley, Self::TEXT_PRIMARY);
-        response.on_hover_cursor(egui::CursorIcon::PointingHand)
     }
 
     fn draw_fader(ui: &mut Ui, gain_db: &mut f32, width: f32, label: &str) -> bool {
